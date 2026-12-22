@@ -3,7 +3,11 @@ use std::time::Duration;
 
 use dfui::taffy::{Dimension, LengthPercentageAuto, Position, Style};
 use dfui::widgets::{Styled, column, container, row, stateful, text};
-use dfui::{App, Color, Element, Event, EventCx, Handle, Instant, Layer, Role, Theme, Widget};
+use dfui::anim::ease;
+use dfui::{
+    Animated, App, Color, Element, Event, EventCx, Handle, Instant, Layer, PaintCx, Rect, Role,
+    Theme, Widget,
+};
 
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub enum Lang {
@@ -255,6 +259,15 @@ const LONG_PRESS: Duration = Duration::from_millis(350);
 const CELL: f32 = 40.0;
 /// Transparent space above the keys that previews of the top row pop into.
 pub const OVERHANG: f32 = 64.0;
+/// Held backspace starts repeating after this, then deletes once per `REPEAT`.
+const REPEAT_DELAY: Duration = Duration::from_millis(400);
+const REPEAT: Duration = Duration::from_millis(60);
+/// Space between drawn keys: half of it on each side of a key, which still
+/// takes touches there, so a finger between two keys hits one of them.
+const GAP_X: f32 = 5.0;
+const GAP_Y: f32 = 10.0;
+/// How far a pressed key grows on each side.
+const GROW: f32 = 2.5;
 
 fn emit(o: Option<Out>) {
     if let Some(o) = o {
@@ -274,6 +287,16 @@ struct KeyCap {
     start: usize,
     /// The popup opens leftwards, its first alternative on the right.
     right: bool,
+    fill: Role,
+    pressed: bool,
+}
+
+/// A key's own state, outside the keyboard's: its press animation, and
+/// whether the finger is still on it when a timer fires.
+#[derive(Default)]
+struct Local {
+    held: bool,
+    grow: Animated<f32>,
 }
 
 impl Widget for KeyCap {
@@ -290,16 +313,37 @@ impl Widget for KeyCap {
         let &KeyCap { at, key, alts, start, right, .. } = self;
         let dir = if right { -1.0 } else { 1.0 };
         let mine = move |s: &State| s.pressed.filter(|p| p.at == at);
+        let held = |cx: &mut EventCx, on: Option<bool>| {
+            cx.with_state(|l: &mut Local, _| {
+                if let Some(on) = on {
+                    l.held = on;
+                }
+                l.held
+            })
+        };
         match *ev {
             Event::PointerDown { x, .. } => {
                 cx.capture();
+                held(cx, Some(true));
                 let since = Instant::now();
-                if alts > 0 {
+                if key == Key::Back {
+                    cx.wake_at(since + REPEAT_DELAY);
+                } else if alts > 0 {
                     cx.wake_at(since + LONG_PRESS);
                 }
                 cx.update(self.h, move |s| {
                     s.pressed = Some(Press { at, since, x0: x, long: false, sel: start });
+                    // Deletes on press, so a held key's first repeat follows it.
+                    if key == Key::Back {
+                        emit(press(s, key));
+                    }
                 });
+            }
+            Event::Timer if key == Key::Back => {
+                if held(cx, None) {
+                    emit(Some(Out::Backspace));
+                    cx.wake_at(Instant::now() + REPEAT);
+                }
             }
             Event::Timer => cx.update(self.h, move |s| {
                 if let Some(p) = &mut s.pressed
@@ -318,19 +362,43 @@ impl Widget for KeyCap {
                     p.sel = i.clamp(0.0, alts.saturating_sub(1) as f32) as usize;
                 }
             }),
-            Event::PointerUp { .. } => cx.update(self.h, move |s| {
-                if let Some(p) = mine(s) {
-                    s.pressed = None;
-                    emit(release(s, key, p.long.then_some(p.sel)));
-                }
-            }),
-            Event::Cancel => cx.update(self.h, move |s| {
-                if mine(s).is_some() {
-                    s.pressed = None;
-                }
-            }),
+            Event::PointerUp { .. } => {
+                held(cx, Some(false));
+                cx.update(self.h, move |s| {
+                    if let Some(p) = mine(s) {
+                        s.pressed = None;
+                        if key != Key::Back {
+                            emit(release(s, key, p.long.then_some(p.sel)));
+                        }
+                    }
+                });
+            }
+            Event::Cancel => {
+                held(cx, Some(false));
+                cx.update(self.h, move |s| {
+                    if mine(s).is_some() {
+                        s.pressed = None;
+                    }
+                });
+            }
             _ => {}
         }
+    }
+    /// The key's face, inset from its touch area by half the gap; a pressed key grows.
+    fn paint(&self, cx: &mut PaintCx) {
+        let (now, pressed) = (cx.now, self.pressed);
+        let (g, moving) = cx.with_state(|l: &mut Local, _| {
+            l.grow.to(if pressed { 1.0 } else { 0.0 }, now, Duration::from_millis(90), ease::out_cubic);
+            (l.grow.get(now), l.grow.running(now))
+        });
+        if moving {
+            cx.request_frame();
+        }
+        let r = cx.rect;
+        let (dx, dy) = (GAP_X / 2.0 - GROW * g, GAP_Y / 2.0 - GROW * g);
+        let face = Rect::new(r.x + dx, r.y + dy, r.w - 2.0 * dx, r.h - 2.0 * dy);
+        let color = cx.color(self.fill);
+        cx.fill(face, 6.0 + 2.0 * g, color);
     }
 }
 
@@ -410,10 +478,13 @@ fn key(s: &State, h: Handle<State>, at: (usize, usize), k: Key, grow: f32, right
         Key::Char(_) | Key::Space | Key::Dead(_) => Role::Surface,
         _ => Role::Track,
     };
-    let cap = container(text(label(s, k)).size(20.0))
-        .bg(fill)
-        .content(if lit { Role::OnAccent } else { Role::Ink })
-        .radius(6.0)
+    let (size, ink) = match k {
+        Key::Space => (14.0, Role::Muted),
+        _ if lit => (20.0, Role::OnAccent),
+        _ => (20.0, Role::Ink),
+    };
+    let cap = container(text(label(s, k)).size(size))
+        .content(ink)
         .fill()
         .align(dfui::taffy::AlignItems::CENTER)
         .justify(dfui::taffy::JustifyContent::CENTER);
@@ -428,7 +499,8 @@ fn key(s: &State, h: Handle<State>, at: (usize, usize), k: Key, grow: f32, right
         ..Style::default()
     };
     let start = first(s, k);
-    Element::new(KeyCap { kids, style, at, key: k, h, alts, start, right })
+    let pressed = pressed.is_some();
+    Element::new(KeyCap { kids, style, at, key: k, h, alts, start, right, fill, pressed })
 }
 
 pub struct Keyboard;
@@ -442,9 +514,9 @@ impl App for Keyboard {
                     .into_iter()
                     .enumerate()
                     .map(|(c, (k, grow))| key(s, h, (r, c), k, grow, k != Key::Space && c * 2 >= n));
-                row(keys).gap(5.0).fill().into()
+                row(keys).fill().into()
             });
-            let keys = column(rows).gap(8.0).padding(6.0).bg(Role::Background).fill();
+            let keys = column(rows).padding_xy(2.0, 1.0).bg(Role::Background).fill();
             column([keys.into()]).padding_top(OVERHANG).fill()
         })
         .fill()

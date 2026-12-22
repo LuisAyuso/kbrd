@@ -244,10 +244,13 @@ pub extern "system" fn Java_dev_kbrd_KbrdService_nativeTouch(
 /// the next vsync, or -1 for none until the next touch.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_kbrd_KbrdService_nativeFrame(
-    _env: JNIEnv,
-    _service: JObject,
+    mut env: JNIEnv,
+    service: JObject,
 ) -> jlong {
-    STATE.with_borrow_mut(draw).map_or(-1, |d| d.as_millis() as jlong)
+    let next = STATE.with_borrow_mut(draw).map_or(-1, |d| d.as_millis() as jlong);
+    // Timers type too, e.g. a held backspace.
+    send(&mut env, &service);
+    next
 }
 
 #[unsafe(no_mangle)]
